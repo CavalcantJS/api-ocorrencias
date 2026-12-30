@@ -1,12 +1,14 @@
 from uuid import UUID, uuid4
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 from typing import Literal
 from datetime import date, datetime
 
 app = FastAPI()
 ocorrenciasCliente: dict[UUID, dict] = {}
 ocorrenciasInterno: dict[UUID, dict] = {}
+OCstatus = Literal["Em análise", "Em andamento", "Concluído", "Cancelado"]
+OCurgencia = Literal["Em análise", "Baixa", "Media", "Alta", "Critica"]
 
 
 class EntradaBase_ocorrencia (BaseModel):
@@ -19,12 +21,8 @@ class EntradaCliente_ocorrencia (EntradaBase_ocorrencia):
 class SaidaCliente_ocorrencia (EntradaCliente_ocorrencia):
     id: UUID
     data_hora : datetime
-    status: Literal["Em análise", "Em andamento", "Concluído", "Cancelado"]
-    urgencia : Literal["Em análise", "Baixa", "Media", "Alta", "Critica"]
-
-class Atualizar_OcCliente(BaseModel):
-    status: Literal["Em análise", "Em andamento", "Concluído", "Cancelado"] | None = None
-    urgencia: Literal["Em análise", "Baixa", "Media", "Alta", "Critica"] | None = None
+    status : OCstatus
+    urgencia : OCurgencia
 
 class EntradaInterno_ocorrencia (EntradaBase_ocorrencia):
     local : str = Field(min_length=3, max_length=50)
@@ -33,12 +31,35 @@ class EntradaInterno_ocorrencia (EntradaBase_ocorrencia):
 class SaidaInterno_ocorrencia (EntradaInterno_ocorrencia):
     id: UUID
     data_hora : datetime
-    status: Literal["Em análise", "Em andamento", "Concluído", "Cancelado"]
-    urgencia : Literal["Em análise", "Baixa", "Media", "Alta", "Critica"]
+    status : OCstatus
+    urgencia : OCurgencia
 
-class Atualizar_OcInterno(BaseModel):
-    status: Literal["Em análise", "Em andamento", "Concluído", "Cancelado"] | None = None
-    urgencia: Literal["Em análise", "Baixa", "Media", "Alta", "Critica"] | None = None
+class AtualizarOcorrencia(BaseModel):
+    status : OCstatus | None = None
+    urgencia : OCurgencia | None = None
+
+def Buscar_ocorrencia(banco: dict[UUID, dict], novo_id: UUID):
+    if novo_id not in banco:
+        raise HTTPException(status_code=404, detail = "Ocorrencia não encontrada")
+    return banco[novo_id]
+
+def Atualizar_ocorrencia(banco: dict[UUID, dict], novo_id: UUID, dados: AtualizarOcorrencia): 
+    Ocorrencia_completa =  Buscar_ocorrencia(banco, novo_id)
+
+    if dados.status is not None:
+        Ocorrencia_completa["status"] = dados.status
+    if dados.urgencia is not None:
+        Ocorrencia_completa["urgencia"] = dados.urgencia
+
+    return Ocorrencia_completa
+
+def Deletar_ocorrencia(banco: dict[UUID, dict], novo_id: UUID):
+    Ocorrencia_completa =  Buscar_ocorrencia(banco, novo_id)
+
+    if Ocorrencia_completa["status"] != "Em análise":
+        raise HTTPException(status_code=409, detail= "Apenas ocorrencias em análise podem ser deletadas")
+    
+    return banco.pop(novo_id)
 
 @app.post("/ocorrenciasCliente", status_code=201, response_model=SaidaCliente_ocorrencia)
 def criar_ocorrenciaCliente(dados: EntradaCliente_ocorrencia):
@@ -61,8 +82,8 @@ def listar_ocorrenciasCliente(
     cliente : str | None = None,
     problema : str | None = None,
     prazo : str | None = None,
-    status: Literal["Em análise", "Em andamento", "Concluído", "Cancelado"] | None = None,
-    urgencia: Literal["Em análise", "Baixa", "Media", "Alta", "Critica"] | None = None,
+    status : OCstatus | None = None,
+    urgencia : OCurgencia | None = None,
     ):
 
     resultado = list(ocorrenciasCliente.values())
@@ -89,35 +110,15 @@ def listar_ocorrenciasCliente(
 
 @app.get("/ocorrenciasCliente/{novo_id}", response_model=SaidaCliente_ocorrencia)
 def obter_ocorrenciaCliente(novo_id: UUID):
-    if novo_id not in ocorrenciasCliente:
-        raise HTTPException(status_code=404, detail="Ocorrencia não encontrada")
-    return ocorrenciasCliente[novo_id]
+    return Buscar_ocorrencia(ocorrenciasCliente, novo_id)
 
 @app.patch("/ocorrenciasCliente/{novo_id}", response_model = SaidaCliente_ocorrencia)
-def atualizar_OcCliente(novo_id: UUID, dados: Atualizar_OcCliente):
-    if novo_id not in ocorrenciasCliente:
-        raise HTTPException(status_code=404, detail="Ocorrencia não encontrada")
-    
-    OcorrenciaCliente_completa =  ocorrenciasCliente[novo_id]
-
-    if dados.status is not None:
-        OcorrenciaCliente_completa["status"] = dados.status
-    if dados.urgencia is not None:
-        OcorrenciaCliente_completa["urgencia"] = dados.urgencia
-
-    return OcorrenciaCliente_completa
+def atualizar_OcCliente(novo_id: UUID, dados: AtualizarOcorrencia):
+   return Atualizar_ocorrencia(ocorrenciasCliente, novo_id, dados)
 
 @app.delete("/ocorrenciasCliente/{novo_id}", status_code=200, response_model=SaidaCliente_ocorrencia)
 def deletar_ocorrenciaCliente(novo_id: UUID):
-    if novo_id not in ocorrenciasCliente:
-        raise HTTPException(status_code=404, detail="Ocorrencia não encontrada")
-
-    OcorrenciaCliente_completa = ocorrenciasCliente[novo_id]
-    if OcorrenciaCliente_completa["status"] != "Em análise":
-        raise HTTPException(status_code=409, detail= "Apenas ocorrencias em análise podem ser deletadas")
-
-    ocorrencia_removida = ocorrenciasCliente.pop(novo_id)
-    return ocorrencia_removida
+    return Deletar_ocorrencia(ocorrenciasCliente, novo_id)
 
 @app.post("/ocorrenciasInterno", status_code=201, response_model=SaidaInterno_ocorrencia)
 def criar_ocorrenciaInterno(dados: EntradaInterno_ocorrencia):
@@ -140,8 +141,8 @@ def listar_ocorrenciasInterno(
     local : str | None = None,
     problema : str | None = None,
     solicitante : str | None = None,
-    status: Literal["Em análise", "Em andamento", "Concluído", "Cancelado"] | None = None,
-    urgencia: Literal["Em análise", "Baixa", "Media", "Alta", "Critica"] | None = None
+    status : OCstatus | None = None,
+    urgencia : OCurgencia | None = None
     ):
     resultado = list(ocorrenciasInterno.values())
 
@@ -162,33 +163,13 @@ def listar_ocorrenciasInterno(
 
 @app.get("/ocorrenciasInterno/{novo_id}", response_model=SaidaInterno_ocorrencia)
 def obter_ocorrenciaInterno(novo_id: UUID):
-    if novo_id not in ocorrenciasInterno:
-        raise HTTPException(status_code=404, detail="Ocorrencia não encontrada")
-    return ocorrenciasInterno[novo_id]
+    return Buscar_ocorrencia(ocorrenciasInterno, novo_id)
 
 @app.patch("/ocorrenciasInterno/{novo_id}", response_model = SaidaInterno_ocorrencia)
-def atualizar_OcInterno(novo_id: UUID, dados: Atualizar_OcInterno):
-    if novo_id not in ocorrenciasInterno:
-        raise HTTPException(status_code=404, detail="Ocorrencia não encontrada")
-    
-    OcorrenciaInterno_completa =  ocorrenciasInterno[novo_id]
-
-    if dados.status is not None:
-        OcorrenciaInterno_completa["status"] = dados.status
-    if dados.urgencia is not None:
-        OcorrenciaInterno_completa["urgencia"] = dados.urgencia
-
-    return OcorrenciaInterno_completa
+def atualizar_OcInterno(novo_id: UUID, dados: AtualizarOcorrencia):
+    return Atualizar_ocorrencia(ocorrenciasInterno, novo_id, dados)
     
 
 @app.delete("/ocorrenciasInterno/{novo_id}", status_code=200, response_model=SaidaInterno_ocorrencia)
 def deletar_ocorrenciaInterno(novo_id: UUID):
-    if novo_id not in ocorrenciasInterno:
-        raise HTTPException(status_code=404, detail="Ocorrencia não encontrada")
-
-    OcorrenciaInterno_completa = ocorrenciasInterno[novo_id]
-    if OcorrenciaInterno_completa["status"] != "Em análise":
-        raise HTTPException(status_code=409, detail= "Apenas ocorrencias em análise podem ser deletadas")
-
-    ocorrencia_removida = ocorrenciasInterno.pop(novo_id)
-    return ocorrencia_removida
+    return Deletar_ocorrencia(ocorrenciasInterno, novo_id)
