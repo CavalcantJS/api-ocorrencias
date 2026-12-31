@@ -2,14 +2,15 @@ from uuid import UUID, uuid4
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from typing import Literal
-from datetime import date, datetime
+from datetime import datetime
+from Connect import conectar, inicializar_banco
 
-app = FastAPI()
-ocorrenciasCliente: dict[UUID, dict] = {}
-ocorrenciasInterno: dict[UUID, dict] = {}
+app = FastAPI(title="API de Ocorrências", version="1.0.0")
+inicializar_banco()
+
 OCstatus = Literal["Em análise", "Em andamento", "Concluído", "Cancelado"]
 OCurgencia = Literal["Em análise", "Baixa", "Media", "Alta", "Critica"]
-
+TabelaOcorrencia = Literal["ocorrenciasCliente", "ocorrenciasInterno"]
 
 class EntradaBase_ocorrencia (BaseModel):
     problema : str = Field(min_length=3, max_length=50)
@@ -38,47 +39,60 @@ class AtualizarOcorrencia(BaseModel):
     status : OCstatus | None = None
     urgencia : OCurgencia | None = None
 
-def Buscar_ocorrencia(banco: dict[UUID, dict], novo_id: UUID):
-    if novo_id not in banco:
-        raise HTTPException(status_code=404, detail = "Ocorrencia não encontrada")
-    return banco[novo_id]
+def Buscar_ocorrencia(Tabela_Ocorrencia: TabelaOcorrencia, novo_id: UUID):
+    conn = conectar()
+    linha = conn.execute(f"SELECT * FROM {Tabela_Ocorrencia} WHERE id = ?", (str(novo_id),),).fetchone()
+    conn.close()
 
-def Atualizar_ocorrencia(banco: dict[UUID, dict], novo_id: UUID, dados: AtualizarOcorrencia): 
-    Ocorrencia_completa =  Buscar_ocorrencia(banco, novo_id)
+    if linha is None:
+        raise HTTPException(status_code=404, detail="Ocorrência não encontrada")
+    return dict(linha)
+
+
+def Atualizar_ocorrencia(TabelaOcorrencia: TabelaOcorrencia, novo_id: UUID, dados: AtualizarOcorrencia): 
+    Buscar_ocorrencia(TabelaOcorrencia, novo_id)
+    conn = conectar()
 
     if dados.status is not None:
-        Ocorrencia_completa["status"] = dados.status
+        conn.execute(f"UPDATE {TabelaOcorrencia} SET status = ? WHERE id = ?", (dados.status, str(novo_id)))
     if dados.urgencia is not None:
-        Ocorrencia_completa["urgencia"] = dados.urgencia
+        conn.execute(f"UPDATE {TabelaOcorrencia} SET urgencia = ? WHERE id = ?", (dados.urgencia, str(novo_id)))
 
-    return Ocorrencia_completa
+    conn.commit()
+    conn.close()
+    return Buscar_ocorrencia(TabelaOcorrencia, novo_id)
 
-def Deletar_ocorrencia(banco: dict[UUID, dict], novo_id: UUID):
-    Ocorrencia_completa =  Buscar_ocorrencia(banco, novo_id)
-
-    if Ocorrencia_completa["status"] != "Em análise":
-        raise HTTPException(status_code=409, detail= "Apenas ocorrencias em análise podem ser deletadas")
+def Deletar_ocorrencia(TabelaOcorrencia: TabelaOcorrencia, novo_id: UUID):
+    Ocorrencia_completa =  Buscar_ocorrencia(TabelaOcorrencia, novo_id)
     
-    return banco.pop(novo_id)
+    if Ocorrencia_completa["status"] != "Em análise":
+        raise HTTPException(status_code=409, detail="Apenas ocorrencias em análise podem ser deletadas")
+
+    conn = conectar()
+    conn.execute(f"DELETE FROM {TabelaOcorrencia} WHERE id = ?", (str(novo_id),))
+    conn.commit()
+    conn.close()
+    return Ocorrencia_completa
 
 @app.post("/ocorrenciasCliente", status_code=201, response_model=SaidaCliente_ocorrencia)
 def criar_ocorrenciaCliente(dados: EntradaCliente_ocorrencia):
     novo_id = uuid4()
-    OcorrenciaCliente_completa = {
-        "id": novo_id,
-        "data_hora" : datetime.now(),
-        "cliente": dados.cliente,
-        "problema": dados.problema,
-        "status": "Em análise",
-        "urgencia": "Em análise",
-        "prazo": dados.prazo
-        }
-    ocorrenciasCliente[novo_id] = OcorrenciaCliente_completa
-    return OcorrenciaCliente_completa
+    data_hora = datetime.now()
+    DataString = data_hora.isoformat()
+    conn = conectar()
+
+    conn.execute(
+        "INSERT INTO ocorrenciasCliente (id, data_hora, cliente, problema, status, urgencia, prazo) VALUES (?,?,?,?,?,?,?)",
+        (str(novo_id), DataString, dados.cliente, dados.problema, "Em análise", "Em análise", dados.prazo)
+    )
+    conn.commit()
+    conn.close()
+
+    return { "id": novo_id, "data_hora": data_hora, "cliente": dados.cliente, "problema": dados.problema, "status": "Em análise", "urgencia": "Em análise", "prazo": dados.prazo } 
 
 @app.get("/ocorrenciasCliente/", response_model=list[SaidaCliente_ocorrencia])
 def listar_ocorrenciasCliente(
-    data_hora : date | None = None,
+    data_hora : str | None = None,
     cliente : str | None = None,
     problema : str | None = None,
     prazo : str | None = None,
@@ -86,90 +100,122 @@ def listar_ocorrenciasCliente(
     urgencia : OCurgencia | None = None,
     ):
 
-    resultado = list(ocorrenciasCliente.values())
+    query = "SELECT * FROM ocorrenciasCliente"
+    condicoes = []
+    parametros = []
 
     if data_hora is not None:
-        resultado = [t for t in resultado if t["data_hora"].date() == data_hora]
+        condicoes.append("strftime('%d/%m/%Y', data_hora) LIKE ?")
+        parametros.append(f"%{data_hora}%")
 
     if cliente is not None:
-        resultado = [t for t in resultado if cliente.lower() in t["cliente"].lower()]
+        condicoes.append("LOWER(cliente) LIKE ?")
+        parametros.append(f"%{cliente.lower()}%")
 
     if problema is not None:
-        resultado = [t for t in resultado if problema.lower() in t["problema"].lower()]
+        condicoes.append("LOWER(problema) LIKE ?")
+        parametros.append(f"%{problema.lower()}%")
 
     if prazo is not None:
-        resultado = [t for t in resultado if prazo.lower() in t["prazo"].lower()]
+        condicoes.append("LOWER(prazo) LIKE ?")
+        parametros.append(f"%{prazo.lower()}%")
 
     if status is not None:
-        resultado = [t for t in resultado if t["status"] == status]
+        condicoes.append("status = ?")
+        parametros.append(status)
 
     if urgencia is not None:
-        resultado = [t for t in resultado if t["urgencia"] == urgencia]
+        condicoes.append("urgencia = ?")
+        parametros.append(urgencia)
 
-    return resultado
+    if condicoes:
+        query += " WHERE " + " AND ".join(condicoes)
+
+    conn = conectar()
+    linhas = conn.execute(query, parametros).fetchall()
+    conn.close()
+
+    return [dict(linha) for linha in linhas]
 
 @app.get("/ocorrenciasCliente/{novo_id}", response_model=SaidaCliente_ocorrencia)
 def obter_ocorrenciaCliente(novo_id: UUID):
-    return Buscar_ocorrencia(ocorrenciasCliente, novo_id)
+    return Buscar_ocorrencia("ocorrenciasCliente", novo_id)
 
 @app.patch("/ocorrenciasCliente/{novo_id}", response_model = SaidaCliente_ocorrencia)
 def atualizar_OcCliente(novo_id: UUID, dados: AtualizarOcorrencia):
-   return Atualizar_ocorrencia(ocorrenciasCliente, novo_id, dados)
+   return Atualizar_ocorrencia("ocorrenciasCliente", novo_id, dados)
 
 @app.delete("/ocorrenciasCliente/{novo_id}", status_code=200, response_model=SaidaCliente_ocorrencia)
 def deletar_ocorrenciaCliente(novo_id: UUID):
-    return Deletar_ocorrencia(ocorrenciasCliente, novo_id)
+    return Deletar_ocorrencia("ocorrenciasCliente", novo_id)
 
 @app.post("/ocorrenciasInterno", status_code=201, response_model=SaidaInterno_ocorrencia)
 def criar_ocorrenciaInterno(dados: EntradaInterno_ocorrencia):
     novo_id = uuid4()
-    OcorrenciaInterno_completa = {
-        "id": novo_id,
-        "data_hora" : datetime.now(),
-        "local": dados.local,
-        "problema": dados.problema,
-        "status": "Em análise", 
-        "urgencia": "Em análise", 
-        "solicitante": dados.solicitante
-        }
-    ocorrenciasInterno[novo_id] = OcorrenciaInterno_completa
-    return OcorrenciaInterno_completa
+    data_hora = datetime.now()
+    DataString = data_hora.isoformat()
+    conn = conectar()
+
+    conn.execute(
+        "INSERT INTO ocorrenciasInterno (id, data_hora, local, problema, solicitante, status, urgencia) VALUES (?,?,?,?,?,?,?)",
+    (str(novo_id), DataString, dados.local, dados.problema, dados.solicitante, "Em análise", "Em análise"))
+
+    conn.commit()
+    conn.close()
+
+    return { "id": novo_id, "data_hora": data_hora, "local": dados.local, "problema": dados.problema, "solicitante": dados.solicitante, "status": "Em análise", "urgencia": "Em análise" }
 
 @app.get("/ocorrenciasInterno/", response_model=list[SaidaInterno_ocorrencia])
 def listar_ocorrenciasInterno(
-    data_hora : date | None = None,
+    data_hora : str | None = None,
     local : str | None = None,
     problema : str | None = None,
     solicitante : str | None = None,
     status : OCstatus | None = None,
     urgencia : OCurgencia | None = None
     ):
-    resultado = list(ocorrenciasInterno.values())
+
+    query = "SELECT * FROM ocorrenciasInterno"
+    condicoes = []
+    parametros = []
 
     if data_hora is not None:
-        resultado = [t for t in resultado if t["data_hora"].date() == data_hora]
+        condicoes.append("strftime('%d/%m/%Y', data_hora) LIKE ?")
+        parametros.append(f"%{data_hora}%")
     if local is not None:
-        resultado = [t for t in resultado if local.lower() in t["local"].lower()]
+        condicoes.append("LOWER(local) LIKE ?")
+        parametros.append(f"%{local.lower()}%")
     if problema is not None:
-        resultado = [t for t in resultado if problema.lower() in t["problema"].lower()] 
+        condicoes.append("LOWER(problema) LIKE ?")
+        parametros.append(f"%{problema.lower()}%")
     if solicitante is not None:
-        resultado = [t for t in resultado if solicitante.lower() in t["solicitante"].lower()]
+        condicoes.append("LOWER(solicitante) LIKE ?")
+        parametros.append(f"%{solicitante.lower()}%")
     if status is not None:
-        resultado = [t for t in resultado if t["status"] == status]
+        condicoes.append("status = ?")
+        parametros.append(status)
     if urgencia is not None:
-        resultado = [t for t in resultado if t["urgencia"] == urgencia]
+        condicoes.append("urgencia = ?")
+        parametros.append(urgencia)
 
-    return resultado
+    if condicoes:
+        query += " WHERE " + " AND ".join(condicoes)
+
+    conn = conectar()
+    linhas = conn.execute(query, parametros).fetchall()
+    conn.close()
+    
+    return [dict(linha) for linha in linhas]
 
 @app.get("/ocorrenciasInterno/{novo_id}", response_model=SaidaInterno_ocorrencia)
 def obter_ocorrenciaInterno(novo_id: UUID):
-    return Buscar_ocorrencia(ocorrenciasInterno, novo_id)
+    return Buscar_ocorrencia("ocorrenciasInterno", novo_id)
 
 @app.patch("/ocorrenciasInterno/{novo_id}", response_model = SaidaInterno_ocorrencia)
 def atualizar_OcInterno(novo_id: UUID, dados: AtualizarOcorrencia):
-    return Atualizar_ocorrencia(ocorrenciasInterno, novo_id, dados)
+    return Atualizar_ocorrencia("ocorrenciasInterno", novo_id, dados)
     
 
 @app.delete("/ocorrenciasInterno/{novo_id}", status_code=200, response_model=SaidaInterno_ocorrencia)
 def deletar_ocorrenciaInterno(novo_id: UUID):
-    return Deletar_ocorrencia(ocorrenciasInterno, novo_id)
+    return Deletar_ocorrencia("ocorrenciasInterno", novo_id)
